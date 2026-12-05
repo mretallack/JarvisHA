@@ -76,3 +76,26 @@ Open questions / blockers:
   (`data/clips/preview-voice1.wav`, `preview-voice3.wav`). Waiting on him to
   say which one is KITT.
 - Progress/status: `python3 /home/mark/git/JarvisHA/tools/kitt-voice/pipeline.py status`.
+
+### 2026-12-05 15:35 — whole corpus segmented, KITT voice found
+
+- The detached `run_corpus.sh` finished **all 41 episodes** overnight: 129 blocks,
+  10,372 unique utterances, ~17 hours of speech. 12 GB disk free.
+- Re-ran `pick.py` over the whole corpus. At cosine 0.7 it splits into 1012
+  groups, which is too fine — the top-ranked groups were stray single lines
+  that happened to say "Michael". Fixed the ranking: a group now has to hold
+  at least `--min-utt` (default 40) utterances and 3 minutes of speech to count
+  as a voice, and a line that *opens* with "Michael" scores double.
+- With that fix the winner is unambiguous: **group 681 — 1141 utterances,
+  179 minutes of speech, present in all 41 episodes, median pitch 128 Hz**,
+  and 613 KITT-words against ~20 for the next candidate. Its lines read like
+  KITT: "We heat-seeking rockets are approaching from the southwest. Can we
+  dodge?", "tracking scope, working. Perfectly, Michael."
+- Sanity check on the rest: group 610 is the **narrator** (the "young loner on
+  a crusade…" opening monologue); group 723 is Michael Knight. Neither scores
+  near KITT on wording.
+- Previews written to `data/clips/preview-voice0..5.wav` and delivered as
+  mp3: `kitt-0.mp3` (group 681, best guess), `kitt-1.mp3`, `kitt-2.mp3`.
+- Caveat: group 681 is not perfectly pure — a few Michael lines sit inside it.
+  If the preview sounds mixed, re-cluster just that group and keep the densest
+  sub-group.

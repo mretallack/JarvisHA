@@ -93,6 +93,8 @@ def main(argv=None) -> int:
     ap.add_argument("--seconds", type=float, default=30.0, help="max length of each preview clip")
     ap.add_argument("--threshold", type=float, default=0.7,
                     help="cosine distance for two utterances to count as one voice")
+    ap.add_argument("--min-utt", type=int, default=40,
+                    help="smallest group to treat as a real voice (not a stray line)")
     args = ap.parse_args(argv)
 
     rows = load_rows()
@@ -115,22 +117,29 @@ def main(argv=None) -> int:
 
     CLIPS.mkdir(parents=True, exist_ok=True)
 
-    hints = ["michael", "kitt", "affirmative", "sensor", "turbo", "compute",
-             "i'm afraid", "my scanner", "negative"]
+    hints = ["michael", "kitt", "affirmative", "sensor", "scanner", "turbo",
+             "compute", "i'm afraid", "my scanner", "negative", "my sensors"]
 
     def duration(lab: int) -> float:
         return sum(r["end"] - r["start"] for r in groups[lab])
 
-    def kitty(lab: int) -> int:
+    def kitty(lab: int) -> float:
         """How KITT-like a group's wording is. 'Michael' is the strongest tell:
-        KITT addresses Michael constantly, and few other speakers do."""
-        text = " ".join(r["text"].lower() for r in groups[lab])
-        return sum(text.count(h) for h in hints)
+        KITT addresses Michael constantly, and few other speakers do. A line
+        that OPENS with 'Michael' counts double -- that is how KITT answers."""
+        total = 0.0
+        for r in groups[lab]:
+            t = r["text"].lower()
+            total += sum(t.count(h) for h in hints)
+            if t.strip().startswith("michael"):
+                total += 2
+        return total
 
     def score(lab: int) -> float:
-        """KITT-ish words per minute. Bigger groups win ties, so a real voice
-        beats a one-off line that happens to say 'Michael'."""
-        if len(groups[lab]) < 6 or duration(lab) < 0.5:
+        """KITT-ish words per minute, among groups big enough to be a real
+        character. A tiny group is ignored: one stray line that happens to say
+        'Michael' is not a voice."""
+        if len(groups[lab]) < args.min_utt or duration(lab) < 3.0:
             return 0.0
         return kitty(lab) / duration(lab)
 
