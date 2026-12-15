@@ -62,9 +62,9 @@ class SherpaOnnxSttEngine @Inject constructor(
          * phrase many times, e.g. "turn kitchen radio on turn kitchen radio on ..." x31.
          * Sending that to Home Assistant guarantees "No matching devices found".
          *
-         * If the whole string is a whole-number repetition of a shorter phrase, shrink it
-         * to a single occurrence. If there is no such exact period, fall back to removing
-         * immediate duplicate consecutive words.
+         * If the string is a repetition of a shorter phrase (its last cycle may be
+         * partial), shrink it to a single occurrence. If there is no such period, fall
+         * back to removing immediate duplicate consecutive words.
          */
         internal fun collapseRepetitions(text: String): String {
             if (text.isBlank()) return text
@@ -85,16 +85,22 @@ class SherpaOnnxSttEngine @Inject constructor(
         }
 
         /**
-         * If [words] is a whole-number repetition of a shorter token sequence, return a
-         * single occurrence. Otherwise null.
+         * If [words] is a repetition of a shorter token sequence, return a single
+         * occurrence. Otherwise null.
+         *
+         * The last cycle may be **partial**. Whisper's runaway loops often stop mid-phrase
+         * - "turn living room light off" x50 plus a trailing "turn", 251 words in all -
+         * and requiring a whole number of repeats, as this used to, left exactly those
+         * strings untouched. They then went to Home Assistant as 251 words and matched
+         * no device.
+         *
+         * The string must still hold three cycles' worth of words, so a coincidence cannot
+         * pass as a loop.
          */
         private fun collapseWordLoop(words: List<String>): String? {
             val n = words.size
             if (n < 4) return null
-            for (period in 1..(n / 2)) {
-                if (n % period != 0) continue
-                val rep = n / period
-                if (rep < 3) continue // require at least 3 repeats to be confident
+            for (period in 1..(n / 3)) {
                 var matches = true
                 for (i in period until n) {
                     if (!words[i].equals(words[i % period], ignoreCase = true)) {
@@ -103,7 +109,7 @@ class SherpaOnnxSttEngine @Inject constructor(
                     }
                 }
                 if (matches) {
-                    Log.d(TAG, "Collapsed Whisper repetition loop: ${words.size} words -> $period")
+                    Log.d(TAG, "Collapsed Whisper repetition loop: $n words -> $period")
                     return words.subList(0, period).joinToString(" ")
                 }
             }
