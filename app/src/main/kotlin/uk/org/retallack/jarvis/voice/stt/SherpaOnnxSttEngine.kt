@@ -431,17 +431,29 @@ class SherpaOnnxSttEngine @Inject constructor(
             CHUNK_SIZE * 2,
         )
 
-        val record = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            bufferSize,
-        )
+        val record = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+        } catch (t: Throwable) {
+            // The microphone is held by another app, or denied. Do not leave a half-open
+            // capture behind, and stay retryable - a taken microphone is temporary.
+            Log.e(TAG, "Could not open the microphone", t)
+            _state.value = SttState.READY
+            _results.tryEmit(
+                SttResult(text = "Failed to access microphone", isFinal = true, confidence = 0f),
+            )
+            return
+        }
 
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             Log.e(TAG, "AudioRecord failed to initialize")
-            _state.value = SttState.ERROR
+            record.release()
+            _state.value = SttState.READY
             _results.tryEmit(
                 SttResult(text = "Failed to access microphone", isFinal = true, confidence = 0f),
             )
@@ -449,7 +461,18 @@ class SherpaOnnxSttEngine @Inject constructor(
         }
 
         audioRecord = record
-        record.startRecording()
+        try {
+            record.startRecording()
+        } catch (t: Throwable) {
+            Log.e(TAG, "startRecording() failed", t)
+            audioRecord = null
+            record.release()
+            _state.value = SttState.READY
+            _results.tryEmit(
+                SttResult(text = "Failed to access microphone", isFinal = true, confidence = 0f),
+            )
+            return
+        }
         Log.d(TAG, "AudioRecord started (Whisper mode), buffer size=$bufferSize")
         captureSessionIdInternal = record.audioSessionId
 
