@@ -11,10 +11,14 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -30,6 +34,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uk.org.retallack.jarvis.data.db.ConversationSync
 import uk.org.retallack.jarvis.voice.AppForegroundState
+import uk.org.retallack.jarvis.voice.stt.NO_CAPTURE_SESSION_ID
 import javax.inject.Inject
 
 /**
@@ -79,6 +84,47 @@ class WakeWordService : Service() {
     private var listeningJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var audioManager: AudioManager? = null
+
+    /**
+     * True while the microphone has been handed to another app.
+     *
+     * While set, the wake-word listener must not open a capture: another app is using
+     * the microphone and holding a second `AudioRecord` would silence (or block) it.
+     * Cleared by [scheduleMicReclaim] once the other app has finished.
+     */
+    @Volatile
+    private var micYieldedToOtherApp = false
+
+    /** Pending "take the microphone back" timer armed while yielded. */
+    private var micReclaimJob: Job? = null
+
+    /**
+     * True from the moment the wake word fires until its command has been answered and
+     * the listener re-armed.
+     *
+     * While it is set the STT engine owns the microphone, so [startListening] must refuse
+     * to open a second capture. Without this guard, anything that re-arms the listener
+     * during the STT window - most often `MainActivity.onStart` calling
+     * `WakeWordService.start()` because the command itself opened the app - created a
+     * *second* `AudioRecord` about two seconds before the STT one closed. Two concurrent
+     * captures on the same source starve one of them, and because `listeningJob` was then
+     * already active the resume path returned early, leaving the starved capture in place:
+     * the listener stayed deaf until the service was restarted. See
+     * `docs/wake-word-stt-investigation.md` §14.
+     */
+    @Volatile
+    private var commandInFlight = false
+
+    /**
+     * Called by the platform whenever any app's recording starts or stops. This is the
+     * yield trigger - Android tells us, rather than us having to poll.
+     */
+    private val recordingConfigCallback = object : AudioManager.AudioRecordingCallback() {
+        override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+            onActiveRecordingsChanged(configs)
+        }
+    }
 
     @Volatile
     private var lastDetectionTime: Long = 0L
@@ -104,6 +150,12 @@ class WakeWordService : Service() {
         private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
         private const val FRAME_SIZE = 160 // 10ms at 16kHz (microWakeWord streaming step)
         private const val DETECTION_BACKOFF_MS = 15000L
+
+        /**
+         * How long to stay off the microphone after another app stops recording, before
+         * re-arming. Gives a short dictation a clean run instead of fighting for the mic.
+         */
+        private const val MIC_RECLAIM_DELAY_MS = 2000L
 
         /** Length of the "speak now" prompt tone. */
         private const val BEEP_DURATION_MS = 300L
@@ -202,6 +254,7 @@ class WakeWordService : Service() {
             return START_NOT_STICKY
         }
 
+        startWatchingForOtherRecordings()
         startListening()
         // START_STICKY so the system restarts us (with a null intent) if this process is
         // killed for memory. Without it, a single low-memory kill left wake word silently
@@ -214,6 +267,7 @@ class WakeWordService : Service() {
     override fun onDestroy() {
         Log.i(TAG, "WakeWordService destroyed (userStopped=$userStopped, restarts=$restartCount)")
         running = false
+        stopWatchingForOtherRecordings()
         stopListening()
         releaseWakeLock()
         serviceScope.cancel()
@@ -232,8 +286,31 @@ class WakeWordService : Service() {
         Log.i(TAG, "Task removed; keeping wake word listener running")
     }
 
-    private fun startListening() {
-        if (listeningJob?.isActive == true) return
+    /**
+     * Arm the wake-word listener.
+     *
+     * @param force true only for the resume path at the end of a command, which is
+     *        re-arming the listener it released. Everything else - notably the
+     *        `WakeWordService.start()` that `MainActivity.onStart` issues - must stand
+     *        down while a command holds the microphone, or it plants a second capture.
+     */
+    private fun startListening(force: Boolean = false) {
+        val refusal = listenerStartRefusal(
+            listeningJobActive = listeningJob?.isActive == true,
+            micYieldedToOtherApp = micYieldedToOtherApp,
+            commandInFlight = commandInFlight,
+            sttCaptureSessionId = sttEngine.captureSessionId,
+            forced = force,
+        )
+        if (refusal != null) {
+            // "already listening" is the normal case, not a noteworthy event.
+            if (refusal == ListenerStartRefusal.ALREADY_LISTENING) {
+                Log.d(TAG, refusal.logMessage)
+            } else {
+                Log.i(TAG, refusal.logMessage)
+            }
+            return
+        }
 
         listeningJob = serviceScope.launch {
             // Initialize TTS for speaking responses
@@ -275,9 +352,14 @@ class WakeWordService : Service() {
         audioRecord?.let {
             try {
                 it.stop()
-                it.release()
             } catch (e: Exception) {
-                Log.e(TAG, "Error stopping audio record", e)
+                Log.w(TAG, "Error stopping audio record", e)
+            }
+            try {
+                it.release()
+                Log.i(TAG, "Microphone released")
+            } catch (e: Exception) {
+                Log.w(TAG, "Error releasing audio record", e)
             }
         }
         audioRecord = null
@@ -307,6 +389,144 @@ class WakeWordService : Service() {
     }
 
     /**
+     * Start watching every app's recording so we can hand the microphone over.
+     *
+     * Android allocates the microphone to one app at a time, so an always-on
+     * `AudioRecord` here blocks every other app (MicroCrew's dictation saw
+     * `NotReadableError`). Rather than polling, we ask the platform to tell us:
+     * [AudioManager.AudioRecordingCallback] fires the moment any app opens or closes a
+     * recording, and reports whether our own capture has been silenced.
+     */
+    private fun startWatchingForOtherRecordings() {
+        if (audioManager != null) return
+        val manager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (manager == null) {
+            Log.w(TAG, "No AudioManager - cannot share the microphone with other apps")
+            return
+        }
+        try {
+            manager.registerAudioRecordingCallback(
+                recordingConfigCallback,
+                Handler(Looper.getMainLooper()),
+            )
+            audioManager = manager
+            Log.i(TAG, "Watching for other apps' recordings (microphone sharing enabled)")
+            // Someone may already be recording before we start listening.
+            onActiveRecordingsChanged(manager.activeRecordingConfigurations)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Could not watch for other apps' recordings", t)
+        }
+    }
+
+    private fun stopWatchingForOtherRecordings() {
+        audioManager?.let {
+            try {
+                it.unregisterAudioRecordingCallback(recordingConfigCallback)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Could not stop watching recordings", t)
+            }
+        }
+        audioManager = null
+        micReclaimJob?.cancel()
+        micReclaimJob = null
+    }
+
+    /** The capture this listener holds, or null when it holds none. */
+    private fun ourCaptureSessionId(): Int? = audioRecord?.audioSessionId
+
+    /**
+     * Every capture this app holds: this listener's and the STT engine's.
+     *
+     * The platform reports a recording by its session id alone, so any capture left out of
+     * this set looks like another app's. Without the STT engine's id the listener stood
+     * itself down whenever its own Whisper capture was running, and logged "another app is
+     * recording" about itself (see `docs/wake-word-stt-investigation.md` §13).
+     */
+    private fun ourCaptureSessionIds(): Set<Int> = buildSet {
+        audioRecord?.audioSessionId?.let { if (it != NO_CAPTURE_SESSION_ID) add(it) }
+        val stt = sttEngine.captureSessionId
+        if (stt != NO_CAPTURE_SESSION_ID) add(stt)
+    }
+
+    private fun toActiveRecording(config: AudioRecordingConfiguration) = ActiveRecording(
+        clientAudioSessionId = config.clientAudioSessionId,
+        // isClientSilenced() is API 29+; below that the flag is unavailable.
+        isSilenced = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && config.isClientSilenced,
+    )
+
+    /**
+     * The set of active recordings just changed. Let go of the microphone if someone
+     * else wants it. Always called on the main thread.
+     */
+    private fun onActiveRecordingsChanged(configs: List<AudioRecordingConfiguration>) {
+        val recordings = configs.map { toActiveRecording(it) }
+        val ours = ourCaptureSessionIds()
+        if (!shouldYieldMicrophone(recordings, ours, ourCaptureSessionId())) return
+
+        if (!micYieldedToOtherApp) {
+            Log.i(
+                TAG,
+                "Another app is recording (sessions=${recordings.map { it.clientAudioSessionId }}, " +
+                    "ours=$ours) - releasing the microphone",
+            )
+            micYieldedToOtherApp = true
+            serviceScope.launch { releaseMicForOtherApp() }
+        }
+        startMicReclaimLoop()
+    }
+
+    /** Give the microphone away: stop the listener and release the capture. */
+    private suspend fun releaseMicForOtherApp() {
+        listeningJob?.cancel()
+        listeningJob = null
+        releaseAudioRecord()
+        try {
+            wakeWordEngine.stopListening()
+        } catch (t: Throwable) {
+            Log.w(TAG, "Could not stop the wake word engine while yielding the mic", t)
+        }
+        Log.i(TAG, "Wake word paused - microphone handed to the other app")
+        // If that app had already gone (or never appears again) no further callback is
+        // coming, so make sure a reclaim is armed.
+        if (micYieldedToOtherApp) startMicReclaimLoop()
+    }
+
+    /**
+     * Poll until nobody else is recording, then arm the wake word again.
+     *
+     * A timer rather than a "they stopped" callback, because on some Android versions
+     * another app's recording is not reported to us at all - we would otherwise never
+     * learn that the microphone is free again. The check is only a list of a few small
+     * objects every [MIC_RECLAIM_DELAY_MS], and only while we are standing down.
+     */
+    private fun startMicReclaimLoop() {
+        if (micReclaimJob?.isActive == true) return
+        micReclaimJob = serviceScope.launch {
+            while (isActive) {
+                delay(MIC_RECLAIM_DELAY_MS)
+                if (anotherAppStillRecording()) {
+                    Log.d(TAG, "Another app still has the microphone - staying off it")
+                    continue
+                }
+                micYieldedToOtherApp = false
+                micReclaimJob = null
+                Log.i(TAG, "Microphone free again - re-arming the wake word")
+                startListening()
+                return@launch
+            }
+        }
+    }
+
+    /** True while a recording that is not ours is still active. */
+    private fun anotherAppStillRecording(): Boolean {
+        val manager = audioManager ?: return false
+        return anotherAppIsRecording(
+            manager.activeRecordingConfigurations.map { toActiveRecording(it) },
+            ourCaptureSessionIds(),
+        )
+    }
+
+    /**
      * Suspend the wake-word listener and release the microphone.
      *
      * The wake-word detector and the STT engine both open an AudioRecord on the same
@@ -324,8 +544,14 @@ class WakeWordService : Service() {
 
     /** Resume wake-word listening after STT has finished with the microphone. */
     private fun resumeWakeWordCapture() {
+        if (micYieldedToOtherApp) {
+            Log.d(TAG, "Not resuming wake word capture - another app has the microphone")
+            return
+        }
         Log.d(TAG, "Resuming wake word capture")
-        startListening()
+        // Forced: this is the end of the command, so the listener may re-arm even though
+        // the STT engine has only just given the microphone back.
+        startListening(force = true)
     }
 
     @Suppress("MissingPermission")
@@ -397,31 +623,49 @@ class WakeWordService : Service() {
 
         val buffer = ShortArray(FRAME_SIZE)
 
-        val scope = kotlinx.coroutines.coroutineScope {
-            while (isActive) {
-                val read = record.read(buffer, 0, FRAME_SIZE)
-                if (read > 0) {
-                    val samples = if (read == FRAME_SIZE) buffer else buffer.copyOf(read)
+        // Every exit path - a read error, a thrown exception, cancellation, or a normal
+        // return - must give the microphone back. A capture left open here is what kept
+        // the microphone busy for hours while the app sat idle.
+        try {
+            kotlinx.coroutines.coroutineScope {
+                while (isActive) {
+                    val read = record.read(buffer, 0, FRAME_SIZE)
+                    if (read > 0) {
+                        val samples = if (read == FRAME_SIZE) buffer else buffer.copyOf(read)
 
-                    // Check quiet hours
-                    if (wakeWordEngine.isInQuietHours()) {
-                        continue
+                        // Check quiet hours
+                        if (wakeWordEngine.isInQuietHours()) {
+                            continue
+                        }
+
+                        // Process audio
+                        wakeWordEngine.processAudio(samples)
+
+                        // Check for detection
+                        if (wakeWordEngine.state.value == WakeWordState.DETECTED) {
+                            onWakeWordDetected()
+                            // Reset state back to LISTENING so we don't re-trigger
+                            wakeWordEngine.startListening()
+                        }
+                    } else if (read < 0) {
+                        Log.e(TAG, "AudioRecord read error: $read")
+                        break
                     }
-
-                    // Process audio
-                    wakeWordEngine.processAudio(samples)
-
-                    // Check for detection
-                    if (wakeWordEngine.state.value == WakeWordState.DETECTED) {
-                        onWakeWordDetected()
-                        // Reset state back to LISTENING so we don't re-trigger
-                        wakeWordEngine.startListening()
-                    }
-                } else if (read < 0) {
-                    Log.e(TAG, "AudioRecord read error: $read")
-                    break
                 }
             }
+        } finally {
+            if (audioRecord === record) audioRecord = null
+            try {
+                record.stop()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error stopping audio record", e)
+            }
+            try {
+                record.release()
+            } catch (e: Exception) {
+                Log.w(TAG, "Error releasing audio record", e)
+            }
+            Log.i(TAG, "Audio capture stopped - microphone released")
         }
     }
 
@@ -432,6 +676,9 @@ class WakeWordService : Service() {
             return
         }
         lastDetectionTime = now
+        // Armed before anything else: from here until the resume below, the microphone
+        // belongs to this command and a second capture must not be opened.
+        commandInFlight = true
 
         Log.i(TAG, "Wake word detected! Processing in background...")
 
@@ -486,9 +733,13 @@ class WakeWordService : Service() {
                     // The main process's Room observer can't see writes from this process,
                     // so tell it to re-read the conversation history.
                     ConversationSync.notifyChanged(applicationContext)
-                    resumeWakeWordCapture()
                 }
             } finally {
+                // However this command ended - answered, cancelled, or thrown out of
+                // pauseWakeWordCapture() - the microphone goes back to the listener.
+                // Cleared *before* the resume, which would otherwise refuse itself.
+                commandInFlight = false
+                resumeWakeWordCapture()
                 AppForegroundState.endActiveSession()
             }
 

@@ -317,6 +317,164 @@ is confirmed by voice only.
 
 ---
 
+## 12. The wake word held the microphone for hours (§4 revisited)
+
+**Symptom:** with JARVIS running, every other app that asked for the microphone failed.
+MicroCrew's dictation showed *"Microphone is unavailable - another app may be using it"*
+(`NotReadableError`).
+
+**Evidence:** `dumpsys audio` showed `rec update … src:VOICE_RECOGNITION pack:uk.org.retallack.jarvis`
+with **no matching `rec stop`** for hours at a time — 6h42m, then 2h18m. `appops get … RECORD_AUDIO`
+read `allow; time=+2h18m ago (running)`.
+
+**Cause:** two separate faults.
+
+1. **By design, the listener held a `VOICE_RECOGNITION` capture continuously.** Android
+   allocates the microphone to one app at a time, so an always-on capture blocks every
+   other app. This is a platform rule (§4 was the same rule, seen from the other side).
+2. **The capture leaked on error paths.** `WakeWordService.captureAudio()` only released the
+   `AudioRecord` when the *caller* called `releaseAudioRecord()`. A read error (`break`), or
+   any exception out of `processAudio()`, returned from the function with the record still
+   recording and the field still pointing at it.
+
+**Fixes:**
+
+| Change | Where |
+|---|---|
+| The read loop is wrapped in `try/finally`; the record is always stopped and released | `WakeWordService.captureAudio()` |
+| `releaseAudioRecord()` stops and releases in separate `try` blocks (a failing `stop()` no longer skips `release()`) | `WakeWordService` |
+| The microphone is **handed to any other app that asks**, and taken back afterwards | `WakeWordService` + `MicSharing.kt` |
+| An `AudioRecord` that fails to open is released, and leaves the engine *retryable* (`READY`, not a permanent `ERROR`) | `SherpaOnnxSttEngine.recordAudio()` |
+
+**How the yield is detected** — the platform tells us, we do not poll for it. A single
+`AudioManager.AudioRecordingCallback` is registered while the service runs; Android calls it
+the moment any app opens or closes a recording. Two signals mean "let go":
+
+- **Another app is recording.** Each active recording carries a *client* audio session id;
+  ours is `AudioRecord.getAudioSessionId()`, so any other id in the list is somebody else.
+  (`getClientPackageName()` would say so directly but is a **system API**, not in the public
+  SDK — and the `Executor` overload of `registerAudioRecordingCallback` is not public either.)
+- **Our capture was silenced.** `AudioRecordingConfiguration.isClientSilenced()` (API 29+)
+  turns true once the platform has already given the microphone away, so our stream is zeros.
+
+Either one stops the listener, releases the capture and stops the engine. A 2 s poll then
+re-arms the wake word once no recording that is not ours remains — a poll rather than a
+"they stopped" callback, because on some Android versions another app's recording is not
+reported to us at all, so we could never learn the microphone was free.
+
+**New log markers:** `Watching for other apps' recordings (microphone sharing enabled)`,
+`Another app is recording (sessions=…, ours=…) - releasing the microphone`,
+`Wake word paused - microphone handed to the other app`,
+`Microphone free again - re-arming the wake word`,
+`Audio capture stopped - microphone released`.
+
+**Accepted behaviour:** while JARVIS is idle *and nothing else is recording*, it still holds
+the microphone — that is what an always-on wake word is. It now lets go the moment another
+app asks, which is what MicroCrew needs.
+
+---
+
+## 13. Two faults in the 18:57 logs (2026-12-15)
+
+**Symptom:** one spoken command came back as *"turn living room light off"* **50 times**, and
+Home Assistant answered "No matching devices found". The next attempt worked.
+
+**Fault 1 — the repetition guard needed a whole number of repeats.**
+
+`Whisper result: 'turn living room light off …'` was **251 words**: the phrase 50 times plus a
+trailing "turn". `collapseWordLoop()` required `n % period == 0`, so a partial last cycle
+defeated it, no `Collapsing Whisper repetition loop` line was logged, and the 251-word string
+went to Home Assistant unchanged. The fallback only strips *adjacent* duplicate words, which
+does nothing to a repeated phrase.
+
+| Change | Where |
+|---|---|
+| The last cycle may be partial; three cycles' worth of words must still fit | `SherpaOnnxSttEngine.collapseWordLoop()` |
+
+**Fault 2 — the microphone yield counted JARVIS's own capture as another app's.**
+
+The log said `Another app is recording (sessions=[7385], ours=null)`, but `dumpsys audio`
+showed session 7385 was JARVIS's own STT capture:
+
+```
+rec update riid:4247 uid:10342 session:7385 src:VOICE_RECOGNITION not silenced pack:uk.org.retallack.jarvis
+```
+
+The service knew only the *wake-word* capture's session id, and it holds no capture while the
+STT engine records, so every own capture looked foreign. The listener stood itself down for
+nothing and logged "staying off it" every 2 s (18:57:38 and 18:58:51).
+
+| Change | Where |
+|---|---|
+| The STT engine publishes the session id of the capture it holds | `SttEngine.captureSessionId`, `SherpaOnnxSttEngine` |
+| The yield policy takes the *set* of our captures, not one id | `MicSharing.kt` — `shouldYieldMicrophone` |
+
+**Not a cause:** the `ASSIST` entry added to the manifest the same evening. The log has no
+assist intent, and the microphone work came from the wake word.
+
+**Also seen:** the UI process was killed by the LMK at 18:58:18 (353 MB RSS, swap low) while
+the `:wakeword` process survived — the process split doing its job.
+
+---
+
+## 14. The listener that never came back (2026-12-15, 19:19)
+
+**Symptom.** Three commands answered normally (19:15:53, 19:18:26, 19:19:02), and then the
+wake word stopped responding for seven minutes while the user was trying it - the
+"doesn't respond most of the time" complaint.
+
+| Time | Event |
+|---|---|
+| 19:18:35.191 | `Resuming wake word capture` (end of a command) |
+| 19:18:35.441 | `Audio capture started` - a **fresh** capture 250 ms later (healthy cycle) |
+| 19:19:02.958 | `Wake word detected` |
+| 19:19:03.024 | `Microphone released` - handed to the STT engine |
+| 19:19:03.067 | Whisper's capture opens (session 7817) |
+| 19:19:04.458 | `wm_on_create_called ... MainActivity` - the app was opened **inside** the STT window |
+| 19:19:05.532 | `Applied wake word sensitivity` - `MainActivity.onStart` called `WakeWordService.start()`, so `startListening()` ran |
+| 19:19:05.635 | `Audio capture started` - a **second** `AudioRecord` (session 7833), 2.2 s *before* Whisper's capture ends |
+| 19:19:07.881 | Whisper's capture stops (7817); session 7833 is now alone on the microphone |
+| 19:19:08.752 | `Resuming wake word capture` - and then **nothing**. `listeningJob?.isActive == true`, so the early return left the starved capture in place instead of opening a new one |
+| 19:19:38 → 19:26 | zero detections while the user tried; `dumpsys audio` still listed session 7833 as the app's open recording |
+
+**Cause.** `MainActivity.onStart` re-arms the service on every launch (that is how the
+listener comes back after an install), and it did so here *while the STT engine held the
+microphone*. That planted a second capture - the condition this document already names as
+starving the audio - and then the resume path could not repair it, because it refuses when
+a job is already active. The listener kept a capture it never re-made and stayed deaf until
+the service was restarted.
+
+**Corroboration.** The only transcript Whisper got wrong all evening was in the overlapped
+window (`'What times it?'` - "is" dropped); the two clean cycles read `'What time is it?'`
+exactly.
+
+**Why it feels like "most of the time".** Only one collision is needed and the damage is
+permanent - the listener holds that capture until the service restarts. Nothing in a normal
+session repairs it.
+
+**Fix.** The start decision is now a pure function, `listenerStartRefusal()` in
+`MicSharing.kt`, so the decision and its log line cannot drift:
+
+| Guard | Refusal |
+|---|---|
+| a listener job is active | `ALREADY_LISTENING` |
+| the microphone was yielded to another app | `MIC_YIELDED` |
+| `commandInFlight` is set | `COMMAND_IN_FLIGHT` - the regression above |
+| `sttEngine.captureSessionId != NO_CAPTURE_SESSION_ID` | `STT_HOLDS_MIC` |
+
+`commandInFlight` is set in `onWakeWordDetected()` before anything else and cleared in the
+`finally` that *always* runs, so neither a throw out of `pauseWakeWordCapture()` nor a
+cancellation can strand the listener. `startListening(force = true)` exists for exactly one
+caller - `resumeWakeWordCapture()` at the end of a command - which must re-arm; it still
+cannot start a second listener or take the microphone off another app.
+
+**Verified.** 217 unit tests green (7 new in `MicSharingTest`); live
+`Not starting the listener - it is already listening` when the app is opened with the
+listener already armed; two commands after the install ended with `Resuming wake word
+capture` followed by a fresh `Audio capture started`, with no second capture.
+
+---
+
 ## Known outstanding issues
 
 1. ~~**False positives.**~~ **Addressed by the microWakeWord swap (§11).** The OWW v0.1
@@ -375,6 +533,9 @@ adb shell dumpsys package  uk.org.retallack.jarvis | grep -A3 BootReceiver
 | `Engine initialized: stride=…, inputScale=…, arena=… bytes` | native engine created |
 | `microWakeWord listening (cutoff=…, window=…)` | detection armed at this cutoff |
 | `Wake word detected` | wake word fired |
+| `Not starting the listener - a voice command holds the microphone` | the regression above: something tried to arm a second capture during STT |
+| `Not starting the listener - the speech engine holds the microphone` | same, caught by the STT session id instead of the flag |
+| `Not starting the listener - it is already listening` | harmless: the app was opened while the listener was armed |
 
 ---
 
@@ -392,3 +553,10 @@ adb shell dumpsys package  uk.org.retallack.jarvis | grep -A3 BootReceiver
   (`BOOT_COMPLETED`, `Application.onCreate()`, a bare sticky restart). Android will let
   the service start but deny it the microphone, producing a deaf listener. Arm it only
   from a foreground context (visible activity, widget, or notification tap). See §10.
+- **Never open a second capture while one is in flight.** The listener and the STT engine
+  both record `VOICE_RECOGNITION`, and two concurrent sessions starve one of them (§14).
+  `MainActivity.onStart` calling `WakeWordService.start()` is safe *only* because
+  `startListening()` consults `listenerStartRefusal()` first. Bypassing that guard (§14's
+  `commandInFlight` / `sttEngine.captureSessionId` checks) re-creates a listener that stays
+  deaf until the service is restarted - and it looks exactly like "the wake word stopped
+  working".

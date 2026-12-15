@@ -39,6 +39,15 @@ data class SttResult(
 )
 
 /**
+ * The session id that means "this app holds no capture".
+ *
+ * Android reports every active recording by its *client* audio session id and hides the
+ * owning package, so a listener that shares the microphone can only recognise this app's
+ * own captures by id. See `shouldYieldMicrophone` in the wake-word listener.
+ */
+const val NO_CAPTURE_SESSION_ID = 0
+
+/**
  * Interface for speech-to-text engines.
  * Implementations include Sherpa-ONNX (offline) and potentially others.
  */
@@ -49,6 +58,15 @@ interface SttEngine {
 
     /** Flow of recognition results (partial and final). */
     val results: Flow<SttResult>
+
+    /**
+     * Session id of the capture this engine is holding, or [NO_CAPTURE_SESSION_ID] when it
+     * holds none.
+     *
+     * The wake-word listener reads this to tell an STT capture of ours apart from another
+     * app's recording. Both run in the same process, so a plain property is enough.
+     */
+    val captureSessionId: Int get() = NO_CAPTURE_SESSION_ID
 
     /**
      * Initialize the engine with model files.

@@ -135,6 +135,15 @@ class SherpaOnnxSttEngine @Inject constructor(
     private var recognizer: OfflineRecognizer? = null
     private var modelDir: String? = null
     private var audioRecord: AudioRecord? = null
+
+    /**
+     * Session id of the capture in [audioRecord], published so the wake-word listener can
+     * tell our own recording apart from another app's.
+     */
+    @Volatile
+    private var captureSessionIdInternal = NO_CAPTURE_SESSION_ID
+
+    override val captureSessionId: Int get() = captureSessionIdInternal
     private var recordingJob: Job? = null
     private var idleJob: Job? = null
 
@@ -436,6 +445,7 @@ class SherpaOnnxSttEngine @Inject constructor(
         audioRecord = record
         record.startRecording()
         Log.d(TAG, "AudioRecord started (Whisper mode), buffer size=$bufferSize")
+        captureSessionIdInternal = record.audioSessionId
 
         val shortBuffer = ShortArray(CHUNK_SIZE)
         var totalSamples = 0
@@ -516,6 +526,7 @@ class SherpaOnnxSttEngine @Inject constructor(
             record.stop()
             record.release()
             audioRecord = null
+            captureSessionIdInternal = NO_CAPTURE_SESSION_ID
             Log.d(TAG, "AudioRecord stopped. Total samples: $totalSamples (${totalSamples / SAMPLE_RATE}s)")
         }
 
@@ -636,6 +647,7 @@ class SherpaOnnxSttEngine @Inject constructor(
         recognizer = null
         audioBuffer.clear()
         discardAudioBeforeMs = 0L
+        captureSessionIdInternal = NO_CAPTURE_SESSION_ID
         _state.value = SttState.UNINITIALIZED
     }
 
