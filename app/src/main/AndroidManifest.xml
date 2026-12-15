@@ -61,6 +61,20 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+
+            <!--
+                Lets Android offer this app as the phone's assistant
+                (Settings -> Apps -> Default apps -> Digital assistant app), so the
+                corner swipe / long-press home opens Jarvis instead of another app.
+
+                Deliberately ONLY the assist intent: no VoiceInteractionService, so the
+                system does not bind and keep this process resident. The app is launched
+                on demand, which keeps the heavy STT heap out of memory until asked for.
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <receiver

@@ -65,9 +65,17 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        if (intent?.action == WakeWordService.ACTION_WAKE_WORD) {
-            Log.i(TAG, "Started by wake word detection")
-            wakeWordTriggered.value = true
+        when (intent?.action) {
+            WakeWordService.ACTION_WAKE_WORD -> {
+                Log.i(TAG, "Started by wake word detection")
+                wakeWordTriggered.value = true
+            }
+            // Launched by the phone's assist gesture (corner swipe / long-press home).
+            // Same effect as the wake word: open the voice screen already listening.
+            Intent.ACTION_ASSIST -> {
+                Log.i(TAG, "Started by assist gesture")
+                wakeWordTriggered.value = true
+            }
         }
 
         setContent {
@@ -108,9 +116,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == WakeWordService.ACTION_WAKE_WORD) {
-            Log.i(TAG, "Wake word intent received (onNewIntent)")
-            wakeWordTriggered.value = true
+        when (intent.action) {
+            WakeWordService.ACTION_WAKE_WORD -> {
+                Log.i(TAG, "Wake word intent received (onNewIntent)")
+                wakeWordTriggered.value = true
+            }
+            Intent.ACTION_ASSIST -> {
+                Log.i(TAG, "Assist intent received (onNewIntent)")
+                wakeWordTriggered.value = true
+            }
         }
     }
 }
